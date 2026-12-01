@@ -30,6 +30,10 @@ Surplus source:
   battery is already full and the extra is otherwise being exported. No
   special handling needed here.
 
+  Exception: the PV plan (see PV_PLAN_ENABLED) lets the vehicle share the
+  surplus with a not-yet-full battery when the VRM forecast confirms the
+  battery will still reach 100% today.
+
 Modes:
   IDLE        - No vehicle connected (State A)
   PV_WAIT     - Vehicle connected, waiting for PV surplus (hysteresis)
@@ -95,6 +99,8 @@ import logging
 import signal
 import threading
 import subprocess
+import json
+import urllib.request
 from enum import Enum
 from pymodbus.client.sync import ModbusSerialClient
 
@@ -187,6 +193,25 @@ BATTERY_LIFE_KEEP_CHARGED = None   # DISABLED - see docstring: "Keep batteries
 # Marker file to survive a crash/restart mid-FORCE-session without leaving
 # the ESS stuck in "Keep batteries charged" forever.
 BATTERY_LIFE_STATE_FILE = '/data/helios-abb-terra-ac/.battery_life_saved'
+
+# PV plan: charge battery and vehicle simultaneously when the VRM solar
+# forecast says the battery will still get full today. The battery gets the
+# share of the current PV surplus it needs to reach 100% by the end of the
+# forecast surplus window, the vehicle gets the rest:
+#   battery_share = energy_to_full / (remaining_forecast_surplus * TRUST)
+#   ev_available  = (export + battery_charge + ev_power) * (1 - battery_share)
+# The share is recomputed every cycle from the real SOC, so a cloudy
+# afternoon automatically shifts priority back to the battery. If the share
+# reaches 1, the forecast is unavailable/stale, or it's night, the original
+# battery-first rule (MIN_BATTERY_SOC_FOR_CHARGING) applies unchanged.
+PV_PLAN_ENABLED     = True
+VRM_API_URL         = 'https://vrmapi.victronenergy.com/v2'
+VRM_TOKEN_FILE      = '/data/helios-abb-terra-ac/.vrm_token'   # never commit the token
+VRM_SITE_ID         = None    # None = auto-detect via /data/venus/unique-id
+FORECAST_REFRESH_S  = 1800    # VRM forecast updates roughly hourly
+FORECAST_MAX_AGE_S  = 3 * 3600
+FORECAST_TRUST      = 0.75    # only rely on 75% of the forecast surplus
+BATTERY_CAPACITY_WH = None    # None = InstalledCapacity (Ah) x battery voltage
 
 DEVICE_INSTANCE  = 40
 
@@ -297,6 +322,96 @@ def get_battery_power():
 def get_battery_soc():
     """Return battery state of charge in %, or None if unavailable."""
     return dbus_get(BATTERY_SERVICE, BATTERY_SOC_PATH)
+
+def get_battery_capacity_wh():
+    """Return usable battery capacity in Wh (config override or BMS data)."""
+    if BATTERY_CAPACITY_WH:
+        return BATTERY_CAPACITY_WH
+    try:
+        result = subprocess.run(
+            [DBUS_CMD, '-y', BATTERY_SERVICE, '/Dc/Battery/BatteryService', 'GetValue'],
+            capture_output=True, text=True, timeout=5
+        )
+        battery_service = result.stdout.strip().strip("'")
+    except Exception as e:
+        log.debug(f"battery service lookup: {e}")
+        return None
+    ah = dbus_get(battery_service, '/InstalledCapacity')
+    volts = dbus_get(BATTERY_SERVICE, '/Dc/Battery/Voltage')
+    if not ah or not volts:
+        return None
+    return ah * volts
+
+# =============================================================================
+# VRM solar forecast (background thread - network calls never block control)
+# =============================================================================
+class VrmForecast:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.buckets = []        # [(hour_start_s, solar_wh, consumption_wh)]
+        self.updated = 0
+        self.site_id = VRM_SITE_ID
+        self.token = None
+
+    def _get(self, path):
+        req = urllib.request.Request(VRM_API_URL + path,
+                                     headers={'X-Authorization': f'Token {self.token}'})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return json.load(r)
+
+    def _detect_site_id(self):
+        with open('/data/venus/unique-id') as f:
+            portal_id = f.read().strip()
+        user_id = self._get('/users/me')['user']['id']
+        for inst in self._get(f'/users/{user_id}/installations')['records']:
+            if inst.get('identifier') == portal_id:
+                return inst['idSite']
+        raise RuntimeError(f"no VRM installation with portal id {portal_id}")
+
+    def refresh(self):
+        if self.token is None:
+            with open(VRM_TOKEN_FILE) as f:
+                self.token = f.read().strip()
+        if self.site_id is None:
+            self.site_id = self._detect_site_id()
+            log.info(f"VRM forecast: using installation {self.site_id}")
+        start = int(time.time()) // 3600 * 3600
+        data = self._get(f'/installations/{self.site_id}/stats?type=forecast'
+                         f'&interval=hours&start={start}&end={start + 36 * 3600}')
+        solar = {ts // 1000: wh for ts, wh in data['records']['solar_yield_forecast'] or []}
+        cons = {ts // 1000: wh for ts, wh in data['records']['vrm_consumption_fc'] or []}
+        buckets = [(ts, solar[ts] or 0.0, cons.get(ts) or 0.0) for ts in sorted(solar)]
+        with self.lock:
+            self.buckets = buckets
+            self.updated = time.time()
+
+    def run(self, is_running):
+        while is_running():
+            try:
+                self.refresh()
+            except Exception as e:
+                log.warning(f"VRM forecast refresh failed: {e}")
+            for _ in range(FORECAST_REFRESH_S * 2):
+                if not is_running():
+                    return
+                time.sleep(0.5)
+
+    def remaining_surplus_wh(self, now):
+        """Forecast PV surplus (solar - consumption) from now until the end
+        of today's daylight window, or None if no usable forecast exists."""
+        with self.lock:
+            if not self.buckets or now - self.updated > FORECAST_MAX_AGE_S:
+                return None
+            buckets = list(self.buckets)
+        total = 0.0
+        for ts, solar_wh, cons_wh in buckets:
+            if ts + 3600 <= now:
+                continue
+            if solar_wh <= 0:
+                break    # end of today's daylight window
+            weight = min(1.0, (ts + 3600 - now) / 3600)
+            total += max(0.0, solar_wh - cons_wh) * weight
+        return total
 
 # =============================================================================
 # Battery-Life override persistence (survives a crash mid-FORCE-session)
@@ -428,6 +543,10 @@ class SolarCharger:
         self.saved_battery_life_state = None  # previous Battery-Life value, while FORCE overrides it
         self.last_keepalive = time.time()
         self.running = True
+        self.forecast = VrmForecast()
+        self.capacity_wh = None
+        self.capacity_read_at = 0
+        self.plan_info = 'off'
 
         signal.signal(signal.SIGTERM, self._shutdown)
         signal.signal(signal.SIGINT, self._shutdown)
@@ -472,7 +591,7 @@ class SolarCharger:
         svc = VeDbusService('com.victronenergy.evcharger.abb_terra_ac_2', register=False)
 
         svc.add_path('/Mgmt/ProcessName', __file__)
-        svc.add_path('/Mgmt/ProcessVersion', '2.7.2-exclusive-rtu')
+        svc.add_path('/Mgmt/ProcessVersion', '2.8.0-exclusive-rtu')
         svc.add_path('/Mgmt/Connection', f'Modbus RTU {MODBUS_PORT}:{MODBUS_ADDRESS}')
         svc.add_path('/DeviceInstance', DEVICE_INSTANCE)
         svc.add_path('/ProductId', 0xB044)
@@ -635,6 +754,7 @@ class SolarCharger:
         log.info(f"  Start hysteresis: {START_HYSTERESIS_S}s")
         log.info(f"  Stop hysteresis:  {STOP_HYSTERESIS_S}s")
         log.info(f"  Poll interval:{POLL_INTERVAL}s")
+        log.info(f"  PV plan:      {'VRM forecast, trust ' + format(FORECAST_TRUST, '.0%') if PV_PLAN_ENABLED else 'off (battery first)'}")
         log.info("  Bus mode: EXCLUSIVE (dbus-modbus-client must ignore this address)")
         log.info("=" * 60)
 
@@ -688,7 +808,39 @@ class SolarCharger:
         control_thread = threading.Thread(target=self.control_loop_thread, daemon=True)
         control_thread.start()
 
+        if PV_PLAN_ENABLED:
+            forecast_thread = threading.Thread(target=self.forecast.run,
+                                               args=(lambda: self.running,), daemon=True)
+            forecast_thread.start()
+
         self.mainloop.run()
+
+    def battery_share(self, battery_soc, now):
+        """Share (0..1) of the current PV surplus the battery needs to still
+        be full by the end of today's forecast surplus window. None means the
+        battery-first rule applies (plan off, no forecast, night, unknown
+        SOC/capacity, or the forecast doesn't cover the battery's need)."""
+        if not PV_PLAN_ENABLED:
+            self.plan_info = 'off'
+            return None
+        surplus_fc_wh = self.forecast.remaining_surplus_wh(now)
+        if not surplus_fc_wh:
+            self.plan_info = 'battery-first (no forecast surplus left today)'
+            return None
+        if now - self.capacity_read_at > 3600 or self.capacity_wh is None:
+            self.capacity_wh = get_battery_capacity_wh()
+            self.capacity_read_at = now
+        if battery_soc is None or self.capacity_wh is None:
+            self.plan_info = 'battery-first (SOC/capacity unknown)'
+            return None
+        needed_wh = max(0.0, 100.0 - battery_soc) / 100.0 * self.capacity_wh
+        share = needed_wh / (surplus_fc_wh * FORECAST_TRUST)
+        self.plan_info = (f'battery needs {needed_wh / 1000:.1f}kWh, forecast surplus '
+                          f'{surplus_fc_wh / 1000:.1f}kWh → battery share {min(share, 1):.0%}')
+        if share >= 1:
+            self.plan_info = 'battery-first (' + self.plan_info + ')'
+            return None
+        return share
 
     def control_loop(self, client):
         now = time.time()
@@ -721,17 +873,28 @@ class SolarCharger:
             log.warning("Could not read grid power from D-Bus")
             return
 
-        charging_w = self.service['/Ac/Power'] or 0
-        surplus_w = -grid_w + charging_w
-        target_a  = self.calculate_target_current(surplus_w)
+        charging_w  = self.service['/Ac/Power'] or 0
+        battery_soc = get_battery_soc()
+        battery_w   = get_battery_power()
+        battery_share = self.battery_share(battery_soc, now)
+
+        if battery_share is None:
+            surplus_w = -grid_w + charging_w
+        else:
+            # PV plan: the battery's own charge power is part of the surplus
+            # being split - it keeps only the share it needs to be full today.
+            spare_w = -grid_w + charging_w + max(0.0, battery_w or 0.0)
+            surplus_w = spare_w * (1.0 - battery_share)
+        target_a = self.calculate_target_current(surplus_w)
 
         # --- Priority gate: the battery gets PV surplus before the vehicle
-        #     does, full stop. Checked directly against SOC, not inferred
-        #     from the grid reading - an external ESS setpoint control can
-        #     make the grid look like it has surplus independently of
-        #     whether the battery actually wants that power. ---
-        battery_soc = get_battery_soc()
-        if battery_soc is not None and battery_soc < MIN_BATTERY_SOC_FOR_CHARGING:
+        #     does, unless the PV plan has confirmed via forecast that it
+        #     will still get full today. Checked directly against SOC, not
+        #     inferred from the grid reading - an external ESS setpoint
+        #     control can make the grid look like it has surplus
+        #     independently of whether the battery actually wants that power. ---
+        battery_first = battery_share is None
+        if battery_first and battery_soc is not None and battery_soc < MIN_BATTERY_SOC_FOR_CHARGING:
             if target_a > 0:
                 log.info(f"Battery SOC {battery_soc:.0f}% is below the "
                          f"{MIN_BATTERY_SOC_FOR_CHARGING}% priority threshold - battery "
@@ -744,7 +907,6 @@ class SolarCharger:
         # --- Secondary safety gate: never charge while the battery is
         #     actually discharging either, regardless of SOC or what the
         #     grid formula claims (covers cases SOC alone might miss). ---
-        battery_w = get_battery_power()
         if battery_w is not None and battery_w < -BATTERY_DISCHARGE_TOLERANCE_W:
             if target_a > 0:
                 log.warning(f"Grid formula claims {surplus_w:.0f}W surplus but battery is "
@@ -830,7 +992,7 @@ class SolarCharger:
                 self.surplus_above_min_since = None
 
         elif self.mode == Mode.PV_CHARGE:
-            if battery_soc is not None and battery_soc < MIN_BATTERY_SOC_FOR_CHARGING:
+            if battery_first and battery_soc is not None and battery_soc < MIN_BATTERY_SOC_FOR_CHARGING:
                 # SOC is not a noisy/transient signal like the grid reading
                 # can be - it changes slowly and is a firm policy decision
                 # ("battery first"), so there is no flapping risk in
@@ -877,7 +1039,7 @@ class SolarCharger:
         power_w = self.service['/Ac/Power'] or 0
         log.info(f"[{self.mode.value}] State={state} Grid={grid_w:+.0f}W "
                  f"Surplus={surplus_w:.0f}W Target={target_a:.1f}A "
-                 f"Charging={power_w:.0f}W")
+                 f"Charging={power_w:.0f}W Plan: {self.plan_info}")
 
 
 # =============================================================================

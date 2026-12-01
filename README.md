@@ -157,6 +157,41 @@ surplus >= 4140W (6A×3ph) for 60s  → start charging
 surplus <  4140W for 300s          → pause (stop session)
 ```
 
+By default the battery comes first: below `MIN_BATTERY_SOC_FOR_CHARGING` (98%) the
+vehicle gets nothing, so it only starts once the battery is full *and* ≥4.1 kW
+are being exported.
+
+### PV Plan Mode (VRM forecast, battery + vehicle simultaneously)
+With `PV_PLAN_ENABLED = True` the daemon fetches the hourly VRM solar and
+consumption forecast for this installation every 30 minutes. If the forecast
+says the battery will still get full today, the battery and the vehicle share
+the PV surplus instead of charging one after the other:
+
+```
+battery_need_Wh = (100% − SOC) × capacity                     (BMS InstalledCapacity × voltage)
+forecast_Wh     = Σ max(0, solar_fc − consumption_fc)  from now until today's PV ends
+battery_share   = battery_need_Wh / (forecast_Wh × 0.75)      (FORECAST_TRUST)
+
+spare_W         = export + battery_charge_W + ev_W
+ev_W            = spare_W × (1 − battery_share)               → same 6–16A / 4.1kW rules
+```
+
+- The share is recomputed every 10 s from the real SOC: if the day turns out
+  worse than forecast, the share grows and the vehicle backs off automatically.
+- `battery_share ≥ 1`, no/stale forecast (> 3 h), night, or no VRM access →
+  the battery-first rule above applies unchanged.
+- The "never charge while the battery is discharging" gate stays active.
+- Every log line shows the current plan, e.g.
+  `Plan: battery needs 6.2kWh, forecast surplus 21.0kWh → battery share 39%`.
+
+Setup: create a VRM access token (VRM → Preferences → Integrations → Access
+tokens) and store it **on the GX device only** - never in the repo:
+```bash
+echo "<token>" > /data/helios-abb-terra-ac/.vrm_token
+chmod 600 /data/helios-abb-terra-ac/.vrm_token
+```
+The VRM installation is detected automatically via `/data/venus/unique-id`.
+
 ### Force Mode (RFID / App / ChargerSync)
 - Triggered when charging starts externally (RFID, ABB app/ChargerSync)
 - Charges at `MAX_CURRENT` until vehicle unplugged or charging stopped externally
@@ -256,13 +291,12 @@ from the `dbus-modbus-client` plugin. Toggling charging mode once in the ABB app
 or a hard refresh of the VRM Portal page, typically resolves this immediately.
 
 ### Dashboard shows the wallbox as "AC Input" instead of "AC Output"
-`/Position` is correctly set to `1` (AC Output) in the daemon, matching a wallbox
-installed behind the Multiplus (in the house, not on the raw grid connection). If
-the GUI still labels it "AC Input", this is the same GUI-caching behaviour as the
-"offline" issue above - a hard refresh of the Cerbo GUI / VRM page, or removing
-and re-adding the device from the Device List, resolves it. It's cosmetic and
-doesn't affect the PV surplus calculation, which reads grid power directly rather
-than relying on this field.
+Fixed in v2.7.2. For EV chargers Victron's `/Position` enum is the **reverse** of
+the PV inverter one: `0` = AC Output, `1` = AC Input (see `EVC_POSITION` in
+`dbus-modbus-client/ev_charger.py`). Earlier versions set `1`, which put the
+wallbox on AC Input. The daemon now sets `0`, matching a wallbox installed behind
+the Multiplus. It doesn't affect the PV surplus calculation, which reads grid
+power directly rather than relying on this field.
 
 ## 🤝 Contributing
 
