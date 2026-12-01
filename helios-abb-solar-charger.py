@@ -472,7 +472,7 @@ class SolarCharger:
         svc = VeDbusService('com.victronenergy.evcharger.abb_terra_ac_2', register=False)
 
         svc.add_path('/Mgmt/ProcessName', __file__)
-        svc.add_path('/Mgmt/ProcessVersion', '2.7.1-exclusive-rtu')
+        svc.add_path('/Mgmt/ProcessVersion', '2.7.2-exclusive-rtu')
         svc.add_path('/Mgmt/Connection', f'Modbus RTU {MODBUS_PORT}:{MODBUS_ADDRESS}')
         svc.add_path('/DeviceInstance', DEVICE_INSTANCE)
         svc.add_path('/ProductId', 0xB044)
@@ -481,7 +481,9 @@ class SolarCharger:
         svc.add_path('/Connected', 0)
         svc.add_path('/AllowedRoles', ['evcharger'])
         svc.add_path('/Role', 'evcharger')
-        svc.add_path('/Position', 1)  # AC output (behind the Multiplus, in the house)
+        # EV charger enum is the reverse of pvinverter: 0 = AC output, 1 = AC input
+        # (see EVC_POSITION in dbus-modbus-client/ev_charger.py)
+        svc.add_path('/Position', 0)  # AC output (behind the Multiplus, in the house)
         svc.add_path('/NrOfPhases', 3)
 
         svc.add_path('/MaxCurrent', None, gettextcallback=lambda p, v: f"{v:.1f} A" if v is not None else None)
