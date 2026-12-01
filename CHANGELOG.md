@@ -1,5 +1,26 @@
 # Changelog
 
+## [2.8.0] - 2026-12-01
+### Added
+- **PV-Plan (VRM-Prognose):** Akku und Auto laden gleichzeitig, wenn die
+  stündliche VRM-Solar- und Verbrauchsprognose bestätigt, dass der Akku heute
+  trotzdem voll wird. Bisher wurde zuerst der Akku auf 98 % geladen und das
+  Auto erst danach ab ≥ 4,1 kW Einspeisung.
+  - Akku-Anteil = Bedarf bis 100 % / (prognostizierter Überschuss bis PV-Ende × 0,75),
+    jeden Zyklus aus dem echten SOC neu berechnet
+  - Auto bekommt (Einspeisung + Akku-Ladeleistung + EV-Leistung) × (1 − Akku-Anteil)
+  - Rückfall auf „Akku zuerst“ bei fehlender/veralteter Prognose, Nacht oder
+    Akku-Anteil ≥ 100 %; Entlade-Schutz bleibt aktiv
+  - VRM-Installation wird automatisch über `/data/venus/unique-id` erkannt,
+    Token liegt nur auf dem GX (`/data/helios-abb-terra-ac/.vrm_token`)
+  - Abschaltbar über `PV_PLAN_ENABLED = False`
+
+## [2.7.2] - 2026-12-01
+### Fixed
+- Wallbox erschien in GUI/VRM am AC-Input statt am AC-Output. Bei EV-Chargern
+  ist das `/Position`-Enum umgekehrt zu PV-Wechselrichtern (0 = AC-Out,
+  1 = AC-In); der Daemon setzt jetzt `0`.
+
 ## [2.1.0] - 2026-09-05
 ### Changed
 - Grid-Messquelle auf `com.victronenergy.system` (/Ac/Grid/Lx/Power) umgestellt,
