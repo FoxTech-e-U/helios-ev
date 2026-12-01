@@ -32,16 +32,26 @@ automatically, including removing any leftover legacy plugin.
 
 ### If you have (or had) a Huawei inverter on the same RS485 cable
 
-Some Huawei SUN2000 inverters keep transmitting on their RS485 port continuously,
-even when nothing is actively polling them - for example after switching the
-inverter to Modbus TCP (see [helios-victron](https://github.com/FoxTech-e-U/helios-victron)).
-This unsolicited traffic corrupts communication for every other device sharing the
-same physical wire, including a perfectly healthy ABB Terra setup.
+Earlier versions of this README blamed the Huawei inverter itself for transmitting
+unsolicited data on the RS485 bus. **That was a wiring mistake, not a Huawei
+problem:** the documented wiring used COM port Pin 7/9, which most likely belong to
+the inverter's RS485_2 port (Huawei power meter), where the inverter acts as bus
+**master** and transmits on its own. That traffic corrupted communication for every
+device on the same wire, including a perfectly healthy ABB Terra setup.
 
-**If you experience intermittent, hard-to-explain communication failures on a
-shared RS485 bus, physically disconnect any Huawei RS485 wiring** - don't just
-stop polling it in software. This was the root cause of extended instability in
-earlier testing of this project.
+**Wire the Huawei to RS485_1 instead: Pin 1 = A, Pin 3 = B, Pin 13 = GND.** On RS485_1
+the inverter is a plain slave and only answers when asked, so it can share the bus
+with the ABB as long as each device has its own Modbus address (Huawei 1, ABB 2).
+See [helios-victron](https://github.com/FoxTech-e-U/helios-victron) (v2.1.0+) for the
+Huawei RTU setup.
+
+Note: this daemon owns the serial port exclusively, so `dbus-modbus-client` can't
+poll the Huawei on the *same* USB adapter - use a second RS485-USB adapter for the
+Huawei, or read it via Modbus TCP.
+
+If you still see intermittent, hard-to-explain failures on a shared bus, check for
+unsolicited traffic (see Troubleshooting) - a device wired to a master port is the
+most likely cause.
 
 ## 🌟 Features
 
