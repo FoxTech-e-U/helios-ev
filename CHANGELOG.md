@@ -1,5 +1,21 @@
 # Changelog
 
+## [2.8.1] - 2026-12-01
+### Fixed
+- **serial-starter griff nach Firmware-Updates wieder auf den ABB-Port zu.** Die udev-Regel,
+  die den RS485-Adapter vom serial-starter ausschließt, liegt in `/etc` und wird bei jedem
+  Venus-OS-Update gelöscht. Danach startete der serial-starter alle ~30 s gps-dbus,
+  vedirect-interface, dbus-modbus-client usw. auf demselben Port wie der Daemon.
+  `rc.local` stellt die Regel jetzt bei jedem Boot wieder her, wendet sie per
+  `udevadm trigger` an und stoppt bereits gestartete Dienste (`stop-tty.sh`).
+- `install.sh`: bestehender `rc.local`-Block wurde bei Updates nie ersetzt
+  („already configured“) – wird jetzt immer neu geschrieben (mit End-Marker),
+  Legacy-Block „helios-ev service restore“ wird entfernt
+- `install.sh`: Update startete den laufenden Daemon nie neu (alter Code lief weiter)
+- `install.sh`: Verbindungstest kollidierte auf dem Bus mit dem laufenden Daemon –
+  Daemon wird für den Test pausiert
+- `install.sh`: udev-Regel wird sofort angewendet, kein Reboot mehr nötig
+
 ## [2.8.0] - 2026-12-01
 ### Added
 - **PV-Plan (VRM-Prognose):** Akku und Auto laden gleichzeitig, wenn die

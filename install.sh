@@ -131,8 +131,11 @@ if [ -n "$PATH_TAG" ]; then
             echo "ACTION==\"add\", ENV{ID_BUS}==\"usb\", ENV{ID_PATH_TAG}==\"${PATH_TAG}\", ENV{VE_SERVICE}=\"ignore\""
         } >> "$RULES_FILE"
         mount -o remount,ro /
-        print_success "Permanent udev rule added (scoped to USB path $PATH_TAG)"
-        print_warning "A REBOOT is required for this udev rule to take full effect"
+        udevadm control --reload-rules 2>/dev/null || true
+        udevadm trigger --action=add --sysname-match=${DEVICE} 2>/dev/null || true
+        /opt/victronenergy/serial-starter/stop-tty.sh ${DEVICE} 2>/dev/null || true
+        print_success "udev rule added and applied (scoped to USB path $PATH_TAG)"
+        print_info "Firmware updates remove it again - rc.local (step 7) restores it on every boot"
     fi
 else
     print_warning "Could not determine ID_PATH_TAG for $DEVICE - permanent serial-starter"
@@ -156,6 +159,13 @@ print_success "Installed to $DAEMON_DIR/ (port: /dev/$DEVICE, address: $MODBUS_A
 # Step 5: Verify connectivity (before daemon takes exclusive ownership)
 # ---------------------------------------------------------------------------
 print_header "Step 5: Verify ABB Connectivity"
+
+# A running daemon (update/re-install) would collide with the test on the bus
+if [ -d "$SERVICE_DIR" ]; then
+    print_info "Pausing running daemon for the connectivity test..."
+    svc -d "$SERVICE_DIR" 2>/dev/null || true
+    sleep 3
+fi
 
 python3 - "$DEVICE" "$MODBUS_ADDR" << 'PYEOF'
 import sys, time
@@ -205,15 +215,38 @@ print_success "runit service installed: $SERVICE_DIR"
 print_header "Step 7: Persist via rc.local"
 
 RC_MARKER="# helios-ev exclusive-rtu"
-if ! grep -q "$RC_MARKER" "$RC_LOCAL" 2>/dev/null; then
-    cat >> "$RC_LOCAL" << EOF
+RC_END="# end helios-ev exclusive-rtu"
+[ -f "$RC_LOCAL" ] || echo '#!/bin/sh' > "$RC_LOCAL"
 
-$RC_MARKER
+# Always rewrite the block so updates replace older versions of it
+if grep -qx "$RC_END" "$RC_LOCAL" 2>/dev/null; then
+    sed -i "/^$RC_MARKER\$/,/^$RC_END\$/d" "$RC_LOCAL"
+else
+    sed -i "/^$RC_MARKER\$/,/^fi\$/d" "$RC_LOCAL" 2>/dev/null || true   # pre-2.8.1 block
+fi
+sed -i '/^# helios-ev service restore$/,/^fi$/d' "$RC_LOCAL" 2>/dev/null || true   # legacy block
+
+{
+    echo ""
+    echo "$RC_MARKER"
+    if [ -n "$PATH_TAG" ]; then
+        cat << RCEOF
+# Firmware updates replace /etc and drop the udev rule that hides this RS485
+# adapter from serial-starter - restore and re-apply it on every boot
+if ! grep -qF "$PATH_TAG" /etc/udev/rules.d/serial-starter.rules; then
+    mount -o remount,rw /
+    echo 'ACTION=="add", ENV{ID_BUS}=="usb", ENV{ID_PATH_TAG}=="$PATH_TAG", ENV{VE_SERVICE}="ignore"' >> /etc/udev/rules.d/serial-starter.rules
+    mount -o remount,ro /
+    udevadm control --reload-rules
+    udevadm trigger --action=add --sysname-match=${DEVICE}
+fi
+RCEOF
+    fi
+    cat << RCEOF
+# Stop anything serial-starter already started on this port
+/opt/victronenergy/serial-starter/stop-tty.sh ${DEVICE} 2>/dev/null || true
 # Ensure dbus-modbus-client never re-acquires the ABB address after an update
 dbus -y com.victronenergy.settings /Settings/ModbusClient/${DEVICE}/Devices SetValue "$NEW_DEVICES" 2>/dev/null || true
-# Belt-and-suspenders: also tell serial-starter to leave this port alone,
-# in case the udev rule didn't survive a firmware update
-/opt/victronenergy/serial-starter/stop-tty.sh ${DEVICE} 2>/dev/null || true
 if [ ! -f $SERVICE_DIR/run ]; then
     mkdir -p $SERVICE_DIR/log
     cp $DAEMON_DIR/service/helios-abb-solar-charger/run $SERVICE_DIR/
@@ -221,21 +254,22 @@ if [ ! -f $SERVICE_DIR/run ]; then
     chmod 755 $SERVICE_DIR/run
     chmod 755 $SERVICE_DIR/log/run
 fi
-EOF
-    chmod +x "$RC_LOCAL"
-    print_success "rc.local updated (auto-restore + bus exclusion after firmware updates)"
-else
-    print_info "rc.local already configured"
-fi
+RCEOF
+    echo "$RC_END"
+} >> "$RC_LOCAL"
+chmod +x "$RC_LOCAL"
+print_success "rc.local updated (restores udev exclusion + service after firmware updates)"
 
 # ---------------------------------------------------------------------------
 # Step 8: Start service
 # ---------------------------------------------------------------------------
 print_header "Step 8: Start Service"
 
-touch "$SERVICE_DIR/down"
-sleep 1
+# svc -u: start, svc -t: restart so an update actually runs the new code
 rm -f "$SERVICE_DIR/down"
+sleep 2   # give runsvdir time to pick up a newly created service
+svc -u "$SERVICE_DIR" 2>/dev/null || true
+svc -t "$SERVICE_DIR" 2>/dev/null || true
 sleep 5
 
 STATUS=$(svstat "$SERVICE_DIR" 2>/dev/null || echo "unknown")
